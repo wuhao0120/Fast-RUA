@@ -311,6 +311,14 @@ fi
 [[ -x "$ROBOLAB_PYTHON" ]] || { echo "Error: RoboLab python not executable: $ROBOLAB_PYTHON (run: WORK_DIR=$WORK_DIR bash scripts/install.sh robolab)" >&2; exit 1; }
 [[ -d "$SIM_RUNTIME_DIR/omni_config" ]] || { echo "Error: missing $SIM_RUNTIME_DIR/omni_config (run: WORK_DIR=$WORK_DIR bash scripts/install.sh robolab)" >&2; exit 1; }
 
+echo "[preflight] GPU & NVIDIA driver check:"
+nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv || true
+if ! "$VLLM_PYTHON" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'; print('[preflight] vLLM torch:', torch.__version__, 'cuda:', torch.version.cuda, 'device0:', torch.cuda.get_device_name(0))" ; then
+    echo "Error: vLLM Python ($VLLM_PYTHON) cannot initialize CUDA on this node." >&2
+    echo "Hint: if host driver < CUDA 13, switch image to inference/vllm-openai:v0.28.0 and pass --vllm-python \$(which python3)." >&2
+    exit 1
+fi
+
 # ---- Background process management ----
 BG_PIDS=()
 SAM3_PORTS=()
