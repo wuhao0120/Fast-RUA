@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -18,6 +19,32 @@ import urllib.request
 
 API_FILES_URL = "https://www.modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master&Recursive=True"
 RESOLVE_URL = "https://www.modelscope.cn/models/{repo}/resolve/master/{path}"
+
+
+class RateLimiter:
+    """Thread-safe global byte-rate limiter (token bucket) to keep SSH responsive."""
+
+    def __init__(self, max_mbps: float) -> None:
+        self.rate = max_mbps * 1024 * 1024 if max_mbps > 0 else 0.0
+        self.capacity = self.rate * 1.5 if self.rate > 0 else 0.0
+        self.tokens = self.capacity
+        self.last = time.monotonic()
+        self.lock = threading.Lock()
+
+    def consume(self, nbytes: int) -> None:
+        if self.rate <= 0 or nbytes <= 0:
+            return
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self.last)
+                self.last = now
+                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+                if self.tokens >= nbytes:
+                    self.tokens -= nbytes
+                    return
+                need = (nbytes - self.tokens) / self.rate
+            time.sleep(min(need, 0.25))
 
 
 def make_opener(use_proxy: bool) -> urllib.request.OpenerDirector:
@@ -43,6 +70,7 @@ def download_chunk(
     start: int,
     end: int,
     part_path: Path,
+    limiter: RateLimiter,
     max_retries: int = 8,
 ) -> int:
     expected = end - start + 1
@@ -64,9 +92,10 @@ def download_chunk(
                 if resp.status not in (200, 206):
                     raise RuntimeError(f"HTTP {resp.status}")
                 while True:
-                    buf = resp.read(1024 * 1024)
+                    buf = resp.read(256 * 1024)
                     if not buf:
                         break
+                    limiter.consume(len(buf))
                     out.write(buf)
                     written += len(buf)
             if written != expected:
@@ -88,6 +117,7 @@ def download_file_parallel(
     dest: Path,
     workers: int,
     chunk_mb: int,
+    limiter: RateLimiter,
 ) -> None:
     if dest.is_file() and expected_size > 0 and dest.stat().st_size == expected_size:
         print(f"[skip] {dest.name} ({expected_size / 1e9:.2f} GB) already complete", flush=True)
@@ -107,9 +137,10 @@ def download_file_parallel(
                 req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
                 with opener.open(req, timeout=60) as resp, tmp.open("wb") as out:
                     while True:
-                        buf = resp.read(1024 * 1024)
+                        buf = resp.read(256 * 1024)
                         if not buf:
                             break
+                        limiter.consume(len(buf))
                         out.write(buf)
                 if expected_size > 0 and tmp.stat().st_size != expected_size:
                     raise RuntimeError(f"Size mismatch {tmp.stat().st_size} != {expected_size}")
@@ -142,7 +173,7 @@ def download_file_parallel(
     last_log = time.monotonic()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {
-            pool.submit(download_chunk, opener, url, s, e, p): (i, e - s + 1)
+            pool.submit(download_chunk, opener, url, s, e, p, limiter): (i, e - s + 1)
             for i, s, e, p in ranges
         }
         for fut in as_completed(futs):
@@ -183,10 +214,12 @@ def main() -> int:
     ap.add_argument("--only-file", default="", help="Optional single file path in repo (e.g. sam3.pt)")
     ap.add_argument("--workers", type=int, default=16, help="Parallel Range workers (default: 16)")
     ap.add_argument("--chunk-mb", type=int, default=32, help="Chunk size in MiB (default: 32)")
+    ap.add_argument("--max-mbps", type=float, default=0.0, help="Global speed cap in MiB/s (0 = unlimited)")
     ap.add_argument("--use-proxy", action="store_true", help="Keep HTTP(S)_PROXY instead of direct China CDN")
     args = ap.parse_args()
 
     opener = make_opener(args.use_proxy)
+    limiter = RateLimiter(args.max_mbps)
     files = list_repo_files(opener, args.repo)
     if args.only_file:
         files = [f for f in files if f.get("Path") == args.only_file or f.get("Name") == args.only_file]
@@ -196,12 +229,13 @@ def main() -> int:
     # Download smaller config/tokenizer files first, then large safetensors/pt
     files.sort(key=lambda f: int(f.get("Size") or 0))
     total_gb = sum(int(f.get("Size") or 0) for f in files) / 1e9
-    print(f"[repo] {args.repo}: {len(files)} file(s), {total_gb:.2f} GB -> {args.out_dir}", flush=True)
+    cap_str = f", cap={args.max_mbps:.1f} MiB/s" if args.max_mbps > 0 else ""
+    print(f"[repo] {args.repo}: {len(files)} file(s), {total_gb:.2f} GB -> {args.out_dir} (workers={args.workers}{cap_str})", flush=True)
     for item in files:
         rel = item["Path"]
         size = int(item.get("Size") or 0)
         dest = args.out_dir / rel
-        download_file_parallel(opener, args.repo, rel, size, dest, args.workers, args.chunk_mb)
+        download_file_parallel(opener, args.repo, rel, size, dest, args.workers, args.chunk_mb, limiter)
     print(f"[complete] {args.repo} -> {args.out_dir}", flush=True)
     return 0
 
