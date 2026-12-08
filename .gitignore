@@ -7,7 +7,12 @@ __pycache__/
 .venv/
 .venvs/
 work/
+checkpoints/
 runs/
+idea*/runs/
+idea*/logs/
+idea*/results/
+.parts_*
 artifacts/
 results/
 logs/
